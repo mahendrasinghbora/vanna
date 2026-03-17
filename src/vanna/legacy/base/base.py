@@ -48,6 +48,7 @@ flowchart
 
 """
 
+import ast
 import json
 import os
 import re
@@ -2069,6 +2070,69 @@ class VannaBase(ABC):
 
         return plan
 
+    @staticmethod
+    def _validate_plotly_code(plotly_code: str) -> None:
+        """Validate LLM-generated Plotly code before execution.
+
+        Raises ValueError if the code contains potentially dangerous operations
+        such as imports, file access, network calls, or system commands.
+        """
+        dangerous_modules = {
+            "os", "sys", "subprocess", "shutil", "socket", "http",
+            "urllib", "requests", "pathlib", "importlib", "ctypes",
+            "signal", "multiprocessing", "threading", "pickle",
+            "shelve", "tempfile", "glob", "io", "code", "codeop",
+            "compileall", "webbrowser",
+        }
+
+        dangerous_builtins = {
+            "eval", "exec", "compile", "__import__", "open",
+            "breakpoint", "exit", "quit", "input",
+            "getattr", "setattr", "delattr", "globals", "locals", "vars",
+            "memoryview", "type", "classmethod", "staticmethod", "super",
+        }
+
+        dangerous_attrs = {
+            "__subclasses__", "__bases__", "__class__", "__mro__",
+            "__globals__", "__code__", "__builtins__",
+            "system", "popen", "environ",
+        }
+
+        try:
+            tree = ast.parse(plotly_code)
+        except SyntaxError as e:
+            raise ValueError(f"Invalid Python syntax in plotly code: {e}")
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                module_name = ""
+                if isinstance(node, ast.Import):
+                    module_name = node.names[0].name.split(".")[0]
+                elif node.module:
+                    module_name = node.module.split(".")[0]
+                if module_name in dangerous_modules:
+                    raise ValueError(
+                        f"Unsafe import '{module_name}' detected in plotly code"
+                    )
+
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    if node.func.id in dangerous_builtins:
+                        raise ValueError(
+                            f"Unsafe function call '{node.func.id}()' detected in plotly code"
+                        )
+                elif isinstance(node.func, ast.Attribute):
+                    if node.func.attr in dangerous_attrs:
+                        raise ValueError(
+                            f"Unsafe attribute access '{node.func.attr}' detected in plotly code"
+                        )
+
+            elif isinstance(node, ast.Attribute):
+                if node.attr in dangerous_attrs:
+                    raise ValueError(
+                        f"Unsafe attribute access '{node.attr}' detected in plotly code"
+                    )
+
     def get_plotly_figure(
         self, plotly_code: str, df: pd.DataFrame, dark_mode: bool = True
     ) -> plotly.graph_objs.Figure:
@@ -2092,7 +2156,9 @@ class VannaBase(ABC):
         """
         ldict = {"df": df, "px": px, "go": go}
         try:
-            exec(plotly_code, globals(), ldict)
+            self._validate_plotly_code(plotly_code)
+            restricted_globals = {"__builtins__": {}, "pd": pd, "px": px, "go": go}
+            exec(plotly_code, restricted_globals, ldict)
 
             fig = ldict.get("fig", None)
         except Exception as e:
